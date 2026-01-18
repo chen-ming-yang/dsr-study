@@ -1,0 +1,141 @@
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                           DysarthriaASRModel Pipeline                           │
+└─────────────────────────────────────────────────────────────────────────────────┘
+
+                                    INPUT
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│  mel: [batch, 80, mel_len]          │  history_features: [batch, hist_len, dim] │
+│  mel_lengths: [batch]               │  history_mask: [batch, hist_len]          │
+│  text_ids: [batch, text_len]        │                                           │
+│  text_lengths: [batch]              │                                           │
+└─────────────────────────────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                        WhisperPerceiverEncoder                                  │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  1. Conv Layers (frozen)                                                   │ │
+│  │     mel [batch, 80, 2936] → conv1 → conv2 → [batch, 1468, encoder_dim]     │ │
+│  │     (stride 2 each, so 2936 → 1468 frames)                                 │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  2. Perceiver Module                                                       │ │
+│  │     Input: current_features + history_features (if available)              │ │
+│  │     ┌──────────────────────────────────────────────────────────┐           │ │
+│  │     │  Learnable Latents: [batch, 32, encoder_dim]             │           │ │
+│  │     │           │                                              │           │ │
+│  │     │           ▼                                              │           │ │
+│  │     │  Cross-Attention: latents attend to input features       │           │ │
+│  │     │           │                                              │           │ │
+│  │     │           ▼                                              │           │ │
+│  │     │  Self-Attention Layers (x2)                              │           │ │
+│  │     │           │                                              │           │ │
+│  │     │           ▼                                              │           │ │
+│  │     │  Output: prompts [batch, 32, encoder_dim]                │           │ │
+│  │     └──────────────────────────────────────────────────────────┘           │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  3. Concatenate: [prompts (32) | current_features (1468)]                  │ │
+│  │     → combined: [batch, 1500, encoder_dim]                                 │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  4. Add Positional Embedding (max 1500 positions)                          │ │
+│  │     combined + pos_emb[:seq_len]                                           │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  5. Whisper Encoder Blocks (with LoRA)                                     │ │
+│  │     12 transformer blocks (for base model)                                 │ │
+│  │     - LoRA applied to: query, key, value, out projections                  │ │
+│  │     - Base weights frozen, only LoRA adapters trained                      │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  6. Layer Norm (ln_post)                                                   │ │
+│  │     → encoder_out: [batch, 1500, encoder_dim]                              │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                           LLM Decoder (Qwen2-0.5B)                              │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  7. Project encoder_out to LLM hidden size                                 │ │
+│  │     enc_to_llm_proj: [batch, 1500, encoder_dim] → [batch, 1500, llm_dim]   │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  8. Build Input Sequence (embeddings)                                      │ │
+│  │                                                                            │ │
+│  │  ┌─────────────┬──────────────────┬─────────────────┬──────────────────┐   │ │
+│  │  │ audio_prompt│ encoder_embeds   │ text_prompt     │ text_embeds[:-1] │   │ │
+│  │  │ (8 tokens)  │ (1500 tokens)    │ "语音转文字："   │ (teacher forcing)│   │ │
+│  │  │ [learnable] │ [from whisper]   │ (5 tokens)      │ [target shifted] │   │ │
+│  │  └─────────────┴──────────────────┴─────────────────┴──────────────────┘   │ │
+│  │                                                                            │ │
+│  │  Total: 8 + 1500 + 5 + (text_len - 1) tokens                               │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  9. Labels for Loss                                                        │ │
+│  │                                                                            │ │
+│  │  ┌─────────────────────────────────────────────┬───────────────────────┐   │ │
+│  │  │              -100 (ignored)                 │  text_ids[1:]         │   │ │
+│  │  │   (audio_prompt + encoder + text_prompt)   │  (actual targets)     │   │ │
+│  │  │              enc_len positions              │  text_len - 1 pos     │   │ │
+│  │  └─────────────────────────────────────────────┴───────────────────────┘   │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                          │
+│                                      ▼                                          │
+│  ┌────────────────────────────────────────────────────────────────────────────┐ │
+│  │  10. LLM Forward Pass (with LoRA)                                          │ │
+│  │      - 24 transformer layers (Qwen2-0.5B)                                  │ │
+│  │      - LoRA on: q_proj, k_proj, v_proj, o_proj                             │ │
+│  │      - Base weights frozen                                                 │ │
+│  │      - Cross-entropy loss computed on text positions only                  │ │
+│  └────────────────────────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                                  OUTPUT                                         │
+│  {                                                                              │
+│    "loss": cross_entropy_loss,                                                  │
+│    "accuracy": token_accuracy,                                                  │
+│    "encoder_out": [batch, seq_len, encoder_dim],  # For history manager        │
+│    "encoder_lens": [batch],                                                     │
+│    "pred_tokens": [batch, text_len-1],            # If return_predictions       │
+│    "target_tokens": [batch, text_len-1],                                        │
+│    "target_mask": [batch, text_len-1],                                          │
+│  }                                                                              │
+└─────────────────────────────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                          SpeakerHistoryManager                                  │
+│  - Stores encoder_out for each speaker                                         │
+│  - Max 5 utterances per speaker                                                 │
+│  - Used in next forward pass as history_features                               │
+│  - Enables speaker adaptation via Perceiver cross-attention                    │
+└─────────────────────────────────────────────────────────────────────────────────┘
+
+
+Component	            Status	                Parameters
+Whisper Conv Layers	    ❄️ Frozen	            -
+Whisper Encoder Blocks	❄️ Frozen + 🔥 LoRA	    LoRA adapters only
+Perceiver Module	    🔥 Trainable	        All params
+enc_to_llm_proj	        🔥 Trainable	        Linear layer
+audio_prompt	        🔥 Trainable	        8 × llm_dim
+LLM (Qwen2)	            ❄️ Frozen + 🔥 LoRA	    LoRA adapters only
